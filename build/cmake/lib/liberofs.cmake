@@ -117,6 +117,9 @@ set(liberofs_srcs
 	"${TARGET_SRC_DIR}/metabox.c"
 	"${TARGET_SRC_DIR}/global.c"
 	"${TARGET_SRC_DIR}/importer.c"
+	"${TARGET_SRC_DIR}/manifest.c"
+	"${TARGET_SRC_DIR}/deltas/dm_persistent.c"
+	"${TARGET_SRC_DIR}/deltas/qcow2.c"
 	"${TARGET_SRC_DIR}/base64.c"
 	"${TARGET_SRC_DIR}/compressor_lz4.c"
 	"${TARGET_SRC_DIR}/compressor_lz4hc.c"
@@ -141,6 +144,7 @@ target_precompile_headers(${TARGET} PUBLIC "${CMAKE_BINARY_DIR}/config.h")
 
 target_include_directories(${TARGET} PRIVATE
 	${liberofs_headers}
+	${PROJECT_ROOT_DIR}/lib
 	${libcutils_headers}
 	${libselinux_headers}
 	${liblz4_headers}

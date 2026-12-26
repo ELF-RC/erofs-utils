@@ -10,6 +10,7 @@
 #include "erofs/importer.h"
 #include "liberofs_cache.h"
 #include "liberofs_chunk.h"
+#include "liberofs_file_delta.h"
 #include "liberofs_private.h"
 #include "liberofs_sha256.h"
 #include <unistd.h>
@@ -81,8 +82,7 @@ static unsigned int memhash(const void *buf, size_t len)
 }
 
 static struct erofs_chunkitem *erofs_get_chunk(struct erofs_sb_info *sbi,
-					       int device_id,
-					       u8 *buf, u64 size)
+					       int device_id, u8 *buf, u64 size)
 {
 	struct erofs_bufmgr *bmgr = device_id ? sbi->devs[device_id - 1].bmgr : sbi->bmgr;
 	struct erofs_chunkmgr *chunkmgr = sbi->chunkmgr;
@@ -161,39 +161,184 @@ static struct erofs_chunkitem *erofs_get_chunk(struct erofs_sb_info *sbi,
 	return chunk;
 }
 
-void erofs_inode_fixup_chunkformat(struct erofs_inode *inode)
+/* Bound the buffer for a single newly written chunk, even after extent merging. */
+#define EROFS_DELTA_CHUNK_MAX_BITS	26
+
+int erofs_chunk_apply_deltas(struct erofs_inode *inode,
+			     struct erofs_file_delta *fdl)
 {
-	unsigned int unit, src;
-	u64 extent_count;
-	bool _48bit;
+	struct erofs_sb_info *sbi = inode->sbi;
+	struct erofs_delta_map delta;
+	union erofs_chunk_index_slot *indexes, *old = NULL;
+	struct erofs_chunkitem *chunk;
+	struct erofs_chunkitem flat = { .blkaddr = EROFS_NULL_ADDR };
+	erofs_off_t pos, alignment, len;
+	unsigned int oldbits, chunkbits;
+	u64 count, i;
+	size_t buflen;
+	u8 *buf = NULL;
+	int ret;
+
+	if (inode->datalayout == EROFS_INODE_CHUNK_BASED) {
+		old = inode->chunkindexes;
+		DBG_BUGON(!old);
+		oldbits = inode->u.chunkbits;
+	} else if (inode->datalayout == EROFS_INODE_FLAT_PLAIN) {
+		DBG_BUGON(inode->datasource != EROFS_INODE_DATA_SOURCE_NONE);
+		if (inode->u.i_blkaddr != EROFS_NULL_ADDR) {
+			flat.blkaddr = erofs_inode_dev_baddr(inode);
+			flat.device_id = inode->u.i_blkaddr >> EROFS_I_BLKADDR_DEV_ID_BIT;
+		}
+		oldbits = max_t(unsigned int, sbi->blkszbits,
+				inode->i_size > 1 ? ilog2(inode->i_size - 1) + 1 : 0);
+	} else {
+		return -EOPNOTSUPP;
+	}
+	if (!fdl || !inode->i_size)
+		return 0;
+	alignment = fdl->ops->get_alignment(fdl);
+	if (!alignment)
+		return 0;
+	chunkbits = min_t(unsigned int, oldbits, ilog2(alignment));
+	chunkbits = min_t(unsigned int, chunkbits, EROFS_DELTA_CHUNK_MAX_BITS);
+	if (chunkbits < sbi->blkszbits)
+		return -EOPNOTSUPP;
+	count = ((inode->i_size - 1) >> chunkbits) + 1;
+	if (count > min_t(u64, UINT_MAX, SSIZE_MAX) /
+		    sizeof(struct erofs_inode_chunk_index))
+		return -E2BIG;
+	indexes = calloc(count, sizeof(*indexes));
+	if (!indexes)
+		return -ENOMEM;
+	ret = erofs_blob_init(sbi, 0);
+	if (ret)
+		goto out;
+	for (i = 0; i < count; ++i) {
+		erofs_off_t within;
+
+		pos = i << chunkbits;
+		chunk = old ? old[pos >> oldbits].chunk : &flat;
+		within = old ? pos & ((1ULL << oldbits) - 1) : pos;
+		if (chunk->blkaddr == EROFS_NULL_ADDR) {
+			chunk = &erofs_holechunk;
+		} else if (within || !old) {
+			chunk = erofs_get_unhashed_chunk(sbi, chunk->device_id,
+				chunk->blkaddr + erofs_blknr(sbi, within), 0);
+			if (IS_ERR(chunk)) {
+				ret = PTR_ERR(chunk);
+				goto out;
+			}
+		}
+		indexes[i].chunk = chunk;
+	}
+	delta.offset = 0;
+	while (delta.offset < inode->i_size) {
+		pos = delta.offset;
+		ret = fdl->ops->map(fdl, &delta);
+		if (ret)
+			goto out;
+		if (!delta.length)
+			break;
+		if (delta.offset < pos) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (delta.offset >= inode->i_size)
+			break;
+		delta.length = min(delta.length, inode->i_size - delta.offset);
+		if (delta.vf && delta.sourceoffset > UINT64_MAX - delta.length) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (delta.vf && !buf) {
+			buflen = min_t(erofs_off_t, 1ULL << chunkbits, inode->i_size);
+			buf = malloc(buflen);
+			if (!buf) {
+				ret = -ENOMEM;
+				goto out;
+			}
+		}
+		for (pos = 0; pos < delta.length; pos += len) {
+			bool zero = !delta.vf;
+
+			len = min_t(erofs_off_t, 1ULL << chunkbits, delta.length - pos);
+			if (!zero) {
+				const u8 *p = buf, *end = buf + len;
+
+				ret = erofs_pread(delta.vf, buf, len,
+						  delta.sourceoffset + pos);
+				if (ret)
+					goto out;
+				while (p < end && !*p)
+					++p;
+				zero = p == end;
+			}
+			/* All-zero chunks collapse into a hole. */
+			if (zero)
+				chunk = erofs_get_unhashed_chunk(sbi, 0, EROFS_NULL_ADDR, 0);
+			else
+				chunk = erofs_get_chunk(sbi, 0, buf, len);
+			if (IS_ERR(chunk)) {
+				ret = PTR_ERR(chunk);
+				goto out;
+			}
+			indexes[(delta.offset + pos) >> chunkbits].chunk = chunk;
+		}
+		delta.offset += delta.length;
+	}
+	free(old);
+	inode->chunkindexes = indexes;
+	inode->extent_isize = count * sizeof(struct erofs_inode_chunk_index);
+	inode->datalayout = EROFS_INODE_CHUNK_BASED;
+	inode->u.chunkbits = chunkbits;
+	inode->u.chunkformat = EROFS_CHUNK_FORMAT_INDEXES |
+		(chunkbits - sbi->blkszbits);
+	indexes = NULL;
+	ret = 0;
+out:
+	free(buf);
+	free(indexes);
+	return ret;
+}
+
+int erofs_inode_fixup_chunkformat(struct erofs_inode *inode)
+{
+	union erofs_chunk_index_slot *chunks = inode->chunkindexes;
+	unsigned int unit, count, i;
 
 	if (inode->u.chunkformat & EROFS_CHUNK_FORMAT_INDEXES)
 		unit = sizeof(struct erofs_inode_chunk_index);
 	else
 		unit = EROFS_BLOCK_MAP_ENTRY_SIZE;
 
-	_48bit = inode->u.chunkformat & EROFS_CHUNK_FORMAT_48BIT;
-	if (_48bit)
-		return;
+	count = inode->extent_isize / unit;
+	for (i = 0; i < count; ++i) {
+		erofs_blk_t blkaddr = chunks[i].chunk->blkaddr;
 
-	extent_count = inode->extent_isize / unit;
-	for (src = 0; src < extent_count; ++src) {
-		struct erofs_chunkitem *chunk =
-			*(void **)(inode->chunkindexes + src * sizeof(void *));
-
-		if (chunk->blkaddr == EROFS_NULL_ADDR)
-			continue;
-		if (chunk->blkaddr > UINT32_MAX) {
-			_48bit = true;
+		/* The all-ones address denotes a hole in a 32-bit index. */
+		if (blkaddr != EROFS_NULL_ADDR && blkaddr >= UINT32_MAX)
 			break;
-		}
 	}
-	if (_48bit)
-		inode->u.chunkformat |= EROFS_CHUNK_FORMAT_48BIT;
+	if (i == count)
+		return 0;
+
+	if (unit == EROFS_BLOCK_MAP_ENTRY_SIZE) {
+		if (cfg.c_force_chunkformat == FORCE_INODE_BLOCK_MAP) {
+			erofs_err("%s requires 48-bit chunk indexes", inode->i_srcpath);
+			return -EINVAL;
+		}
+		if (count > min_t(u64, UINT_MAX, SSIZE_MAX) /
+			    sizeof(struct erofs_inode_chunk_index))
+			return -E2BIG;
+		inode->extent_isize = count * sizeof(struct erofs_inode_chunk_index);
+		inode->u.chunkformat |= EROFS_CHUNK_FORMAT_INDEXES;
+	}
+	inode->u.chunkformat |= EROFS_CHUNK_FORMAT_48BIT;
+	return 0;
 }
 
-int erofs_write_chunk_indexes(struct erofs_inode *inode, struct erofs_vfile *vf,
-			      erofs_off_t off)
+s64 erofs_write_chunk_indexes(struct erofs_inode *inode, struct erofs_vfile *vf,
+				 erofs_off_t off)
 {
 	struct erofs_sb_info *sbi = inode->sbi;
 	erofs_blk_t remaining_blks = BLK_ROUND_UP(sbi, inode->i_size);
@@ -201,7 +346,9 @@ int erofs_write_chunk_indexes(struct erofs_inode *inode, struct erofs_vfile *vf,
 	erofs_blk_t extent_end = EROFS_NULL_ADDR, chunkblks, addrmask;
 	erofs_blk_t extent_start = EROFS_NULL_ADDR;
 	erofs_off_t source_offset;
-	unsigned int dst, src, unit, zeroedlen;
+	unsigned int unit, zeroedlen;
+	union erofs_chunk_index_slot *chunks = inode->chunkindexes;
+	u64 dst;
 	bool _48bit;
 
 	if (inode->u.chunkformat & EROFS_CHUNK_FORMAT_INDEXES)
@@ -211,12 +358,9 @@ int erofs_write_chunk_indexes(struct erofs_inode *inode, struct erofs_vfile *vf,
 
 	chunkblks = 1ULL << (inode->u.chunkformat & EROFS_CHUNK_FORMAT_BLKBITS_MASK);
 	_48bit = inode->u.chunkformat & EROFS_CHUNK_FORMAT_48BIT;
-	for (dst = src = 0; dst < inode->extent_isize;
-	     src += sizeof(void *), dst += unit) {
-		struct erofs_chunkitem *chunk;
+	for (dst = 0; dst < inode->extent_isize; dst += unit) {
+		struct erofs_chunkitem *chunk = chunks++->chunk;
 		erofs_blk_t startblk;
-
-		chunk = *(void **)(inode->chunkindexes + src);
 
 		if (chunk->blkaddr == EROFS_NULL_ADDR) {
 			startblk = EROFS_NULL_ADDR;
@@ -269,6 +413,7 @@ int erofs_blob_mergechunks(struct erofs_inode *inode, unsigned int chunkbits,
 			   unsigned int new_chunkbits)
 {
 	struct erofs_sb_info *sbi = inode->sbi;
+	union erofs_chunk_index_slot *chunks = inode->chunkindexes;
 	unsigned int dst, src, unit, count;
 
 	if (new_chunkbits - sbi->blkszbits > EROFS_CHUNK_FORMAT_BLKBITS_MASK)
@@ -283,8 +428,7 @@ int erofs_blob_mergechunks(struct erofs_inode *inode, unsigned int chunkbits,
 
 	count = round_up(inode->i_size, 1ULL << new_chunkbits) >> new_chunkbits;
 	for (dst = src = 0; dst < count; ++dst) {
-		*((void **)inode->chunkindexes + dst) =
-			*((void **)inode->chunkindexes + src);
+		chunks[dst] = chunks[src];
 		src += 1U << (new_chunkbits - chunkbits);
 	}
 
@@ -325,17 +469,18 @@ int erofs_blob_write_chunked_file(struct erofs_inode *inode, int fd,
 				  erofs_off_t startoff, int device_id)
 {
 	struct erofs_sb_info *sbi = inode->sbi;
+	struct erofs_vfile vf = { .fd = fd };
 	unsigned int chunkbits = inode->u.chunkbits;
 	unsigned int count, unit;
 	struct erofs_chunkitem *chunk, *lastch;
-	struct erofs_inode_chunk_index *idx;
+	union erofs_chunk_index_slot *idx;
 	erofs_off_t pos, len, chunksize, interval_start;
 	erofs_blk_t minextblks;
 	u8 *chunkdata;
-	int ret;
+	ssize_t ret;
 
 	/* if the file is fully sparsed, use one big chunk instead */
-	if (lseek(fd, startoff, SEEK_DATA) < 0 && errno == ENXIO) {
+	if (erofs_os_lseek(fd, startoff, SEEK_DATA) < 0 && errno == ENXIO) {
 		chunkbits = ilog2(inode->i_size - 1) + 1;
 		if (chunkbits < sbi->blkszbits)
 			chunkbits = sbi->blkszbits;
@@ -357,7 +502,7 @@ int erofs_blob_write_chunked_file(struct erofs_inode *inode, int fd,
 		return -ENOMEM;
 
 	inode->extent_isize = count * unit;
-	inode->chunkindexes = malloc(count * max(sizeof(*idx), sizeof(void *)));
+	inode->chunkindexes = malloc(count * sizeof(*idx));
 	if (!inode->chunkindexes) {
 		ret = -ENOMEM;
 		goto err;
@@ -368,14 +513,14 @@ int erofs_blob_write_chunked_file(struct erofs_inode *inode, int fd,
 	interval_start = 0;
 
 	for (pos = 0; pos < inode->i_size; pos += len) {
-		off_t offset = lseek(fd, pos + startoff, SEEK_DATA);
+		off_t offset = erofs_os_lseek(fd, pos + startoff, SEEK_DATA);
 
 		if (offset >= 0 && offset < startoff + inode->i_size) {
 			offset -= startoff;
 
 			if (offset != (offset & ~(chunksize - 1))) {
 				offset &= ~(chunksize - 1);
-				if (lseek(fd, offset + startoff, SEEK_SET) !=
+				if (erofs_os_lseek(fd, offset + startoff, SEEK_SET) !=
 					  startoff + offset) {
 					ret = -EIO;
 					goto err;
@@ -397,7 +542,7 @@ int erofs_blob_write_chunked_file(struct erofs_inode *inode, int fd,
 				interval_start = pos;
 			}
 			do {
-				*(void **)idx++ = &erofs_holechunk;
+				idx++->chunk = &erofs_holechunk;
 				pos += chunksize;
 			} while (pos < offset);
 			DBG_BUGON(pos != offset);
@@ -407,8 +552,10 @@ int erofs_blob_write_chunked_file(struct erofs_inode *inode, int fd,
 		}
 
 		len = min_t(u64, inode->i_size - pos, chunksize);
-		ret = read(fd, chunkdata, len);
-		if (ret < len) {
+		ret = erofs_io_read(&vf, chunkdata, len);
+		if (ret < 0)
+			goto err;
+		if (ret != len) {
 			ret = -EIO;
 			goto err;
 		}
@@ -424,7 +571,7 @@ int erofs_blob_write_chunked_file(struct erofs_inode *inode, int fd,
 						&minextblks);
 			interval_start = pos;
 		}
-		*(void **)idx++ = chunk;
+		idx++->chunk = chunk;
 		lastch = chunk;
 	}
 	erofs_update_minextblks(sbi, interval_start, pos, &minextblks);
@@ -445,7 +592,7 @@ int erofs_write_zero_inode(struct erofs_inode *inode)
 	unsigned int chunkbits = ilog2(inode->i_size - 1) + 1;
 	unsigned int count;
 	erofs_off_t chunksize, len, pos;
-	struct erofs_inode_chunk_index *idx;
+	union erofs_chunk_index_slot *idx;
 
 	if (chunkbits < sbi->blkszbits)
 		chunkbits = sbi->blkszbits;
@@ -458,7 +605,7 @@ int erofs_write_zero_inode(struct erofs_inode *inode)
 	count = DIV_ROUND_UP(inode->i_size, chunksize);
 
 	inode->extent_isize = count * EROFS_BLOCK_MAP_ENTRY_SIZE;
-	idx = calloc(count, max(sizeof(*idx), sizeof(void *)));
+	idx = calloc(count, sizeof(*idx));
 	if (!idx)
 		return -ENOMEM;
 	inode->chunkindexes = idx;
@@ -474,7 +621,7 @@ int erofs_write_zero_inode(struct erofs_inode *inode)
 			return PTR_ERR(chunk);
 		}
 
-		*(void **)idx++ = chunk;
+		idx++->chunk = chunk;
 	}
 	inode->datalayout = EROFS_INODE_CHUNK_BASED;
 	return 0;
@@ -485,7 +632,7 @@ int tarerofs_write_chunkes(struct erofs_inode *inode, erofs_off_t data_offset)
 	struct erofs_sb_info *sbi = inode->sbi;
 	unsigned int chunkbits = ilog2(inode->i_size - 1) + 1;
 	unsigned int count, unit, device_id;
-	struct erofs_inode_chunk_index *idx;
+	union erofs_chunk_index_slot *idx;
 	struct erofs_buffer_head *bh;
 	erofs_off_t chunksize, len, pos;
 	erofs_blk_t blkaddr;
@@ -518,7 +665,7 @@ int tarerofs_write_chunkes(struct erofs_inode *inode, erofs_off_t data_offset)
 	count = DIV_ROUND_UP(inode->i_size, chunksize);
 
 	inode->extent_isize = count * unit;
-	idx = calloc(count, max(sizeof(*idx), sizeof(void *)));
+	idx = calloc(count, sizeof(*idx));
 	if (!idx)
 		return -ENOMEM;
 	inode->chunkindexes = idx;
@@ -536,8 +683,8 @@ int tarerofs_write_chunkes(struct erofs_inode *inode, erofs_off_t data_offset)
 			return PTR_ERR(chunk);
 		}
 
-		*(void **)idx++ = chunk;
-		blkaddr += erofs_blknr(sbi, len);
+		idx++->chunk = chunk;
+		blkaddr += BLK_ROUND_UP(sbi, len);
 		data_offset += len;
 	}
 
@@ -546,7 +693,6 @@ int tarerofs_write_chunkes(struct erofs_inode *inode, erofs_off_t data_offset)
 	 * after 1.9 is out.
 	 */
 	if (blkaddr > UINT32_MAX) {
-		inode->u.chunkformat |= EROFS_CHUNK_FORMAT_48BIT;
 		erofs_info("48-bit block addressin enabled for indexing larger tar");
 		erofs_sb_set_48bit(sbi);
 	}
@@ -599,7 +745,7 @@ int erofs_blob_init_device(struct erofs_sb_info *sbi, int device_id)
 	if (!vf)
 		return -ENOMEM;
 
-	fd = open(sbi->devs[device_id - 1].src_path,
+	fd = erofs_os_open(sbi->devs[device_id - 1].src_path,
 		  O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0666);
 	if (fd < 0) {
 		ret = -errno;

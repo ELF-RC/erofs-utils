@@ -54,17 +54,6 @@ unsigned char erofs_mode_to_ftype(umode_t mode)
 	return erofs_ftype_by_mode[(mode & S_IFMT) >> S_SHIFT];
 }
 
-static const unsigned char erofs_dtype_by_ftype[EROFS_FT_MAX] = {
-	[EROFS_FT_UNKNOWN]	= DT_UNKNOWN,
-	[EROFS_FT_REG_FILE]	= DT_REG,
-	[EROFS_FT_DIR]		= DT_DIR,
-	[EROFS_FT_CHRDEV]	= DT_CHR,
-	[EROFS_FT_BLKDEV]	= DT_BLK,
-	[EROFS_FT_FIFO]		= DT_FIFO,
-	[EROFS_FT_SOCK]		= DT_SOCK,
-	[EROFS_FT_SYMLINK]	= DT_LNK
-};
-
 static const umode_t erofs_dtype_by_umode[EROFS_FT_MAX] = {
 	[EROFS_FT_UNKNOWN]	= S_IFMT,
 	[EROFS_FT_REG_FILE]	= S_IFREG,
@@ -82,14 +71,6 @@ umode_t erofs_ftype_to_mode(unsigned int ftype, unsigned int perm)
 		ftype = EROFS_FT_UNKNOWN;
 
 	return erofs_dtype_by_umode[ftype] | perm;
-}
-
-unsigned char erofs_ftype_to_dtype(unsigned int filetype)
-{
-	if (filetype >= EROFS_FT_MAX)
-		return DT_UNKNOWN;
-
-	return erofs_dtype_by_ftype[filetype];
 }
 
 static struct list_head erofs_ihash[65536];
@@ -117,6 +98,7 @@ void erofs_remove_ihash(struct erofs_inode *inode)
 {
 	erofs_down_write(&erofs_ihashlock);
 	list_del(&inode->i_hash);
+	init_list_head(&inode->i_hash);
 	erofs_up_write(&erofs_ihashlock);
 }
 
@@ -202,7 +184,7 @@ int erofs_allocate_inode_bh_data(struct erofs_inode *inode, erofs_blk_t nblocks,
 	struct erofs_sb_info *sbi = inode->sbi;
 	struct erofs_bufmgr *bmgr;
 	struct erofs_buffer_head *bh;
-	int ret, type;
+	int type;
 
 	if (device_id < 0)
 		bmgr = erofs_metadata_bmgr(sbi, false);
@@ -237,8 +219,8 @@ int erofs_allocate_inode_bh_data(struct erofs_inode *inode, erofs_blk_t nblocks,
 	inode->bh_data = bh;
 
 	/* get blkaddr of the bh */
-	ret = erofs_mapbh(NULL, bh->block);
-	DBG_BUGON(ret < 0);
+	erofs_mapbh(NULL, bh->block);
+	DBG_BUGON(bh->block->blkaddr == EROFS_NULL_ADDR);
 
 	/* write blocks except for the tail-end block */
 	if (device_id < 0)
@@ -670,6 +652,7 @@ static int erofs_write_unencoded_data(struct erofs_inode *inode,
 			return -EIO;
 	}
 
+	inode->idata_type = EROFS_IDATA_TYPE_RAW;
 	inode->idata_size = inode->i_size % erofs_blksiz(sbi);
 	remaining = inode->i_size - inode->idata_size;
 
@@ -709,7 +692,7 @@ static int erofs_write_unencoded_data(struct erofs_inode *inode,
 		if (ret < inode->idata_size) {
 			free(inode->idata);
 			inode->idata = NULL;
-			return -EIO;
+			return ret < 0 ? ret : -EIO;
 		}
 	}
 	return 0;
@@ -767,20 +750,27 @@ static int erofs_write_dir_file(const struct erofs_importer *im,
 	return err;
 }
 
+static bool erofs_flat_blkaddr_fits(struct erofs_inode *inode,
+				    erofs_blk_t blkaddr, erofs_blk_t mask)
+{
+	/* FLAT_PLAIN reserves the all-ones address for holes. */
+	return blkaddr < mask || (blkaddr == mask &&
+				  inode->datalayout != EROFS_INODE_FLAT_PLAIN);
+}
+
 static int erofs_inode_map_flat_blkaddr(struct erofs_inode *inode)
 {
-	const struct erofs_sb_info *sbi = inode->sbi;
-	erofs_blk_t dev_startblk;
+	struct erofs_sb_info *sbi = inode->sbi;
+	erofs_blk_t dev_startblk, blkaddr;
 	int dev_id;
 
 	if (inode->u.i_blkaddr == EROFS_NULL_ADDR)
 		return 0;
 
 	dev_id = inode->u.i_blkaddr >> EROFS_I_BLKADDR_DEV_ID_BIT;
-	if (!dev_id)
-		return 0;
-
-	if (dev_id <= sbi->extra_devices) {
+	if (!dev_id) {
+		dev_startblk = 0;
+	} else if (dev_id <= sbi->extra_devices) {
 		if (!sbi->devs[dev_id - 1].uniaddr) {
 			DBG_BUGON(1);	/* impossible now */
 			return -EBUSY;
@@ -794,7 +784,11 @@ static int erofs_inode_map_flat_blkaddr(struct erofs_inode *inode)
 		DBG_BUGON(dev_id != sbi->extra_devices + 1);
 		dev_startblk = sbi->metazone_startblk;
 	}
-	inode->u.i_blkaddr = erofs_inode_dev_baddr(inode) + dev_startblk;
+	blkaddr = erofs_inode_dev_baddr(inode) + dev_startblk;
+	if (!erofs_flat_blkaddr_fits(inode, blkaddr,
+			erofs_sb_has_48bit(sbi) ? BIT_ULL(48) - 1 : UINT32_MAX))
+		return -EOVERFLOW;
+	inode->u.i_blkaddr = blkaddr;
 	return 0;
 }
 
@@ -816,7 +810,8 @@ int erofs_iflush(struct erofs_inode *inode)
 	struct iovec iov[2];
 	char *xattrs = NULL;
 	bool nlink_1 = true;
-	int ret, fmt;
+	int fmt;
+	s64 ret;
 
 	DBG_BUGON(inode->nid == EROFS_NID_UNALLOCATED);
 	DBG_BUGON(bh && erofs_btell(bh, false) != off);
@@ -826,7 +821,6 @@ int erofs_iflush(struct erofs_inode *inode)
 	} else if (is_inode_layout_compression(inode)) {
 		u1.blocks_lo = cpu_to_le32(inode->u.i_blocks);
 	} else if (inode->datalayout == EROFS_INODE_CHUNK_BASED) {
-		erofs_inode_fixup_chunkformat(inode);
 		u1.c.format = cpu_to_le16(inode->u.chunkformat);
 	} else {
 		ret = erofs_inode_map_flat_blkaddr(inode);
@@ -839,7 +833,7 @@ int erofs_iflush(struct erofs_inode *inode)
 	    inode->u.i_blocks > UINT32_MAX) {
 		nb.blocks_hi = cpu_to_le16(inode->u.i_blocks >> 32);
 	} else if (inode->datalayout != EROFS_INODE_CHUNK_BASED &&
-		   inode->u.i_blkaddr > UINT32_MAX) {
+		   !erofs_flat_blkaddr_fits(inode, inode->u.i_blkaddr, UINT32_MAX)) {
 		nb.startblk_hi = cpu_to_le16(inode->u.i_blkaddr >> 32);
 		if (inode->u.i_blkaddr == EROFS_NULL_ADDR) {
 			nlink_1 = false;
@@ -978,6 +972,12 @@ static int erofs_prepare_tail_block(struct erofs_inode *inode)
 			return -EIO;
 		}
 	} else {
+		/*
+		 * TODO: For hard-linked regular files with only tail data,
+		 * account for a possible 48-bit block address when sizing
+		 * the inode.  The tail block is allocated after inode space
+		 * is reserved.
+		 */
 		inode->lazy_tailblock = true;
 	}
 	if (is_inode_layout_compression(inode))
@@ -987,22 +987,24 @@ static int erofs_prepare_tail_block(struct erofs_inode *inode)
 
 static bool erofs_inode_need_48bit(struct erofs_inode *inode)
 {
-	if (inode->datalayout == EROFS_INODE_CHUNK_BASED) {
-		if (inode->u.chunkformat & EROFS_CHUNK_FORMAT_48BIT)
-			return true;
-	} else if (!is_inode_layout_compression(inode)) {
-		if (inode->u.i_blkaddr != EROFS_NULL_ADDR &&
-		    erofs_inode_dev_baddr(inode) > UINT32_MAX)
-			return true;
-	}
-	return false;
+	if (inode->datalayout == EROFS_INODE_CHUNK_BASED)
+		return inode->u.chunkformat & EROFS_CHUNK_FORMAT_48BIT;
+	if (is_inode_layout_compression(inode) ||
+	    inode->u.i_blkaddr == EROFS_NULL_ADDR)
+		return false;
+
+	/* The device base is unknown and an inline tail may spill to disk. */
+	if (S_ISREG(inode->i_mode) && erofs_sb_has_48bit(inode->sbi))
+		return inode->u.i_blkaddr >= UINT32_MAX;
+	return !erofs_flat_blkaddr_fits(inode, erofs_inode_dev_baddr(inode),
+				       UINT32_MAX);
 }
 
-static unsigned int erofs_inode_meta_size(struct erofs_inode *inode)
+static u64 erofs_inode_meta_size(struct erofs_inode *inode)
 {
-	unsigned int inodesize;
+	u64 inodesize;
 
-	inodesize = inode->inode_isize + inode->xattr_isize;
+	inodesize = inode->inode_isize + (u64)inode->xattr_isize;
 	if (inode->extent_isize)
 		inodesize = roundup(inodesize, 8) + inode->extent_isize;
 	return inodesize;
@@ -1014,18 +1016,33 @@ static int erofs_prepare_inode_buffer(struct erofs_importer *im,
 	const struct erofs_importer_params *params = im->params;
 	struct erofs_sb_info *sbi = im->sbi;
 	struct erofs_bufmgr *ibmgr;
-	unsigned int inodesize;
+	u64 inodesize;
 	struct erofs_buffer_head *bh, *ibh;
 
 	DBG_BUGON(inode->bh || inode->bh_inline);
 
+	/* A 48-bit address can expand a block map to 8-byte indexes. */
+	if (inode->datalayout == EROFS_INODE_CHUNK_BASED) {
+		int ret = erofs_inode_fixup_chunkformat(inode);
+
+		if (ret)
+			return ret;
+	}
 	if (erofs_inode_need_48bit(inode)) {
 		if (!erofs_sb_has_48bit(sbi))
 			return -ENOSPC;
-		if (inode->inode_isize == sizeof(struct erofs_inode_compact) &&
-		    inode->i_nlink != 1)
+		/* Chunk indexes store their own high address bits. */
+		if (inode->datalayout != EROFS_INODE_CHUNK_BASED &&
+		    inode->inode_isize == sizeof(struct erofs_inode_compact) &&
+		    inode->i_nlink != 1) {
+			if (params->force_inodeversion == EROFS_FORCE_INODE_COMPACT) {
+				erofs_err("file %s cannot be in compact form",
+					  inode->i_srcpath);
+				return -EINVAL;
+			}
 			inode->inode_isize =
 				sizeof(struct erofs_inode_extended);
+		}
 	}
 	inodesize = erofs_inode_meta_size(inode);
 
@@ -1037,8 +1054,10 @@ static int erofs_prepare_inode_buffer(struct erofs_importer *im,
 		goto noinline;
 
 	/* TODO: tailpacking inline of chunk-based format isn't finalized */
-	if (inode->datalayout == EROFS_INODE_CHUNK_BASED)
+	if (inode->datalayout == EROFS_INODE_CHUNK_BASED) {
+		erofs_sb_set_chunked_file(sbi);
 		goto noinline;
+	}
 
 	if (!is_inode_layout_compression(inode)) {
 		if (params->no_datainline && S_ISREG(inode->i_mode)) {
@@ -1180,9 +1199,9 @@ static int erofs_write_tail_end(struct erofs_importer *im,
 				}
 				inode->lazy_tailblock = false;
 			}
-			ret = erofs_mapbh(NULL, bh->block);
+			erofs_mapbh(NULL, bh->block);
 		}
-		DBG_BUGON(ret < 0);
+		DBG_BUGON(bh->block->blkaddr == EROFS_NULL_ADDR);
 		bmgr = (struct erofs_bufmgr *)bh->block->buffers.fsprivate;
 		pos = erofs_btell(bh, true) - erofs_blksiz(sbi);
 
@@ -1247,15 +1266,15 @@ static bool erofs_should_use_inode_extended(struct erofs_importer *im,
 
 u32 erofs_new_encode_dev(dev_t dev)
 {
-	const unsigned int major = major(dev);
-	const unsigned int minor = minor(dev);
+	const unsigned int major = erofs_os_major(dev);
+	const unsigned int minor = erofs_os_minor(dev);
 
 	return (minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12);
 }
 
 #ifdef WITH_ANDROID
 int erofs_droid_inode_fsconfig(struct erofs_inode *inode,
-			       struct stat *st,
+			       erofs_os_stat_t *st,
 			       const char *path)
 {
 	/* filesystem_config does not preserve file type bits */
@@ -1303,7 +1322,7 @@ int erofs_droid_inode_fsconfig(struct erofs_inode *inode,
 }
 #else
 static int erofs_droid_inode_fsconfig(struct erofs_inode *inode,
-				      struct stat *st,
+				      erofs_os_stat_t *st,
 				      const char *path)
 {
 	return 0;
@@ -1311,7 +1330,7 @@ static int erofs_droid_inode_fsconfig(struct erofs_inode *inode,
 #endif
 
 int __erofs_fill_inode(struct erofs_importer *im, struct erofs_inode *inode,
-		       struct stat *st, const char *path)
+		       erofs_os_stat_t *st, const char *path)
 {
 	struct erofs_importer_params *params = im->params;
 	struct erofs_sb_info *sbi = inode->sbi;
@@ -1353,8 +1372,8 @@ int __erofs_fill_inode(struct erofs_importer *im, struct erofs_inode *inode,
 	return 0;
 }
 
-static int erofs_fill_inode(struct erofs_importer *im, struct erofs_inode *inode,
-			    struct stat *st, const char *path)
+int erofs_fill_inode(struct erofs_importer *im, struct erofs_inode *inode,
+			    erofs_os_stat_t *st, const char *path)
 {
 	const struct erofs_importer_params *params = im->params;
 	int err;
@@ -1438,10 +1457,10 @@ static struct erofs_inode *erofs_iget_from_local(struct erofs_importer *im,
 	const struct erofs_importer_params *params = im->params;
 	struct erofs_sb_info *sbi = im->sbi;
 	struct erofs_inode *inode;
-	struct stat st;
+	erofs_os_stat_t st;
 	int ret;
 
-	ret = lstat(path, &st);
+	ret = erofs_os_lstat(path, &st);
 	if (ret)
 		return ERR_PTR(-errno);
 
@@ -1544,7 +1563,7 @@ static int erofs_mkfs_job_write_file(const struct erofs_mkfs_btctx *btctx,
 	int ret;
 
 	if (inode->datasource == EROFS_INODE_DATA_SOURCE_DISKBUF &&
-	    lseek(ctx->fd, ctx->fpos, SEEK_SET) < 0) {
+	    erofs_os_lseek(ctx->fd, ctx->fpos, SEEK_SET) < 0) {
 		ret = -errno;
 		goto out;
 	}
@@ -1553,7 +1572,7 @@ static int erofs_mkfs_job_write_file(const struct erofs_mkfs_btctx *btctx,
 		ret = erofs_write_compressed_file(ctx->ictx);
 		if (ret != EROFS_RETVAL_FALLBACK)
 			goto out;
-		if (lseek(ctx->fd, ctx->fpos, SEEK_SET) < 0) {
+		if (erofs_os_lseek(ctx->fd, ctx->fpos, SEEK_SET) < 0) {
 			ret = -errno;
 			goto out;
 		}
@@ -1597,7 +1616,8 @@ static int erofs_mkfs_handle_nondirectory(const struct erofs_mkfs_btctx *btctx,
 			symlink = malloc(inode->i_size);
 			if (!symlink)
 				return -ENOMEM;
-			ret = readlink(inode->i_srcpath, symlink, inode->i_size);
+			ret = erofs_os_readlink(inode->i_srcpath, symlink,
+					       inode->i_size);
 			if (ret < 0) {
 				free(symlink);
 				return -errno;
@@ -1614,9 +1634,10 @@ static int erofs_mkfs_handle_nondirectory(const struct erofs_mkfs_btctx *btctx,
 	}
 	if (ret)
 		return ret;
-	erofs_prepare_inode_buffer(btctx->im, inode);
-	erofs_write_tail_end(btctx->im, inode);
-	return 0;
+	ret = erofs_prepare_inode_buffer(btctx->im, inode);
+	if (ret)
+		return ret;
+	return erofs_write_tail_end(btctx->im, inode);
 }
 
 static int erofs_mkfs_create_directory(const struct erofs_mkfs_btctx *ctx,
@@ -1648,6 +1669,10 @@ static int erofs_mkfs_create_directory(const struct erofs_mkfs_btctx *ctx,
 	 * Directory on-disk inodes should be close to other inodes
 	 * in the parent directory since parent directories should
 	 * generally be prioritized.
+	 *
+	 * FIXME: Directory data blocks are allocated later.  A compact
+	 * inode cannot encode a FLAT_PLAIN directory whose first block
+	 * is at UINT32_MAX or above.
 	 */
 	ret = erofs_prepare_inode_buffer(ctx->im, inode);
 	if (ret)
@@ -1764,7 +1789,7 @@ static void *z_erofs_mt_dfops_worker(void *arg)
 	dfops->exited = true;
 	if (ret < 0)
 		pthread_cond_signal(&dfops->full);
-	pthread_exit((void *)(uintptr_t)(ret < 0 ? ret : 0));
+	return (void *)(intptr_t)(ret < 0 ? ret : 0);
 }
 
 static int erofs_mkfs_go(const struct erofs_mkfs_btctx *ctx,
@@ -1869,6 +1894,7 @@ static int erofs_mkfs_import_localdir(struct erofs_importer *im, struct erofs_in
 	__nr_subdirs = *nr_subdirs;
 	__nlink = *i_nlink;
 	while (1) {
+		struct erofs_exclude_rule *rule;
 		struct erofs_inode *inode;
 		struct erofs_dentry *d;
 		char buf[PATH_MAX];
@@ -1886,16 +1912,21 @@ static int erofs_mkfs_import_localdir(struct erofs_importer *im, struct erofs_in
 				break;
 			goto err_closedir;
 		}
-#ifndef __APPLE__
-		if (is_dot_dotdot(dp->d_name))
-#else
-		if (is_dot_dotdot(dp->d_name) ||
-			!strncmp(dp->d_name, ".DS_Store", 9))
+
+		if (is_dot_dotdot(dp->d_name)
+#ifdef __APPLE__
+		    || !strncmp(dp->d_name, ".DS_Store", 9)
 #endif
+		   )
 			continue;
 
 		/* skip if it's a exclude file */
-		if (erofs_is_exclude_path(dir->i_srcpath, dp->d_name))
+		rule = erofs_is_exclude_path(dir->i_srcpath, dp->d_name);
+		if (IS_ERR(rule)) {
+			ret = PTR_ERR(rule);
+			goto err_closedir;
+		}
+		if (rule)
 			continue;
 
 		d = erofs_d_alloc(dir, dp->d_name);
@@ -1931,23 +1962,27 @@ err_closedir:
 	return ret;
 }
 
+bool erofs_nid_is_whiteout(struct erofs_sb_info *sbi, erofs_nid_t nid)
+{
+	struct erofs_inode inode = { .sbi = sbi, .nid = nid };
+	int ret;
+
+	ret = erofs_read_inode_from_disk(&inode);
+	if (ret) {
+		erofs_err("failed to check DT_WHT: %s",
+			  erofs_strerror(ret));
+		DBG_BUGON(1);
+		return false;
+	}
+	return erofs_inode_is_whiteout(&inode);
+}
+
 bool erofs_dentry_is_wht(struct erofs_sb_info *sbi, struct erofs_dentry *d)
 {
 	if (!(d->flags & EROFS_DENTRY_FLAG_VALIDNID))
 		return erofs_inode_is_whiteout(d->inode);
-	if (d->type == EROFS_FT_CHRDEV) {
-		struct erofs_inode ei = { .sbi = sbi, .nid = d->nid };
-		int ret;
-
-		ret = erofs_read_inode_from_disk(&ei);
-		if (ret) {
-			erofs_err("failed to check DT_WHT: %s",
-				  erofs_strerror(ret));
-			DBG_BUGON(1);
-			return false;
-		}
-		return erofs_inode_is_whiteout(&ei);
-	}
+	if (d->type == EROFS_FT_CHRDEV)
+		return erofs_nid_is_whiteout(sbi, d->nid);
 	return false;
 }
 
@@ -2035,24 +2070,28 @@ static int erofs_set_inode_fingerprint(struct erofs_inode *inode, int fd,
 	struct erofs_vfile vf = { .fd = fd };
 	struct sha256_state md;
 	u8 out[32 + sizeof("sha256:") - 1];
-	int ret;
+	off_t ret;
 
 	if (!ishare_xattr_prefix_id)
 		return 0;
 	erofs_sha256_init(&md);
-	do {
+	while (remaining) {
 		u8 buf[32768];
 
 		ret = erofs_io_pread(&vf, buf,
 				     min_t(u64, remaining, sizeof(buf)), pos);
-		if (ret < 0)
-			return ret;
-		if (ret > 0)
-			erofs_sha256_process(&md, buf, ret);
+		if (ret <= 0)
+			return ret < 0 ? ret : -EIO;
+		erofs_sha256_process(&md, buf, ret);
 		remaining -= ret;
 		pos += ret;
-	} while (remaining);
+	}
 	erofs_sha256_done(&md, out + sizeof("sha256:") - 1);
+#if defined(_WIN32) && !defined(__CYGWIN__)
+	ret = erofs_io_lseek(&vf, pos - inode->i_size, SEEK_SET);
+	if (ret < 0)
+		return ret;
+#endif
 	memcpy(out, "sha256:", sizeof("sha256:") - 1);
 	return erofs_setxattr(inode, ishare_xattr_prefix_id, "",
 			      out, sizeof(out));
@@ -2074,12 +2113,13 @@ static int erofs_mkfs_begin_nondirectory(const struct erofs_mkfs_btctx *btctx,
 				return ctx.fd;
 			break;
 		case EROFS_INODE_DATA_SOURCE_LOCALPATH:
-			ctx.fd = open(inode->i_srcpath, O_RDONLY | O_BINARY);
+			ctx.fd = erofs_os_open(inode->i_srcpath, O_RDONLY | O_BINARY);
 			if (ctx.fd < 0)
 				return -errno;
 			break;
 		case EROFS_INODE_DATA_SOURCE_REBUILD_BLOB:
-			ctx.fd = open(inode->rebuild_blobpath, O_RDONLY | O_BINARY);
+			ctx.fd = erofs_os_open(inode->rebuild_blobpath,
+					       O_RDONLY | O_BINARY);
 			if (ctx.fd < 0)
 				return -errno;
 			ctx.fpos = inode->rebuild_src_dataoff;
@@ -2090,14 +2130,16 @@ static int erofs_mkfs_begin_nondirectory(const struct erofs_mkfs_btctx *btctx,
 
 		ret = erofs_set_inode_fingerprint(inode, ctx.fd, ctx.fpos);
 		if (ret < 0)
-			return ret;
+			goto err_close;
 
 		if (inode->datasource != EROFS_INODE_DATA_SOURCE_REBUILD_BLOB &&
-		    inode->sbi->available_compr_algs &&
+		    z_erofs_has_compressors(inode->sbi) &&
 		    erofs_file_is_compressible(im, inode)) {
 			ctx.ictx = erofs_prepare_compressed_file(im, inode);
-			if (IS_ERR(ctx.ictx))
-				return PTR_ERR(ctx.ictx);
+			if (IS_ERR(ctx.ictx)) {
+				ret = PTR_ERR(ctx.ictx);
+				goto err_close;
+			}
 			erofs_bind_compressed_file_with_fd(ctx.ictx,
 							   ctx.fd, ctx.fpos);
 			ret = erofs_begin_compressed_file(ctx.ictx);
@@ -2107,6 +2149,12 @@ static int erofs_mkfs_begin_nondirectory(const struct erofs_mkfs_btctx *btctx,
 	}
 out:
 	return erofs_mkfs_go(btctx, EROFS_MKFS_JOB_NDIR, &ctx, sizeof(ctx));
+
+err_close:
+	/* the diskbuf fd is shared and released along with the diskbuf */
+	if (inode->datasource != EROFS_INODE_DATA_SOURCE_DISKBUF)
+		close(ctx.fd);
+	return ret;
 }
 
 static int erofs_mkfs_handle_inode(const struct erofs_mkfs_btctx *ctx,
@@ -2147,10 +2195,15 @@ static int erofs_mkfs_handle_inode(const struct erofs_mkfs_btctx *ctx,
 	}
 
 	/* strip all unnecessary overlayfs xattrs when ovlfs_strip is enabled */
-	if (params->ovlfs_strip)
-		erofs_clear_opaque_xattr(inode);
-	else if (inode->whiteouts)
-		erofs_set_origin_xattr(inode);
+	if (params->ovlfs_strip) {
+		erofs_clear_ovl_xattr(inode, EROFS_OVL_XATTR_OPAQUE);
+		erofs_clear_ovl_xattr(inode, EROFS_OVL_XATTR_ORIGIN);
+		erofs_clear_ovl_xattr(inode, EROFS_OVL_XATTR_IMPURE);
+	} else if (inode->whiteouts) {
+		ret = erofs_set_ovl_xattr(inode, EROFS_OVL_XATTR_ORIGIN, NULL, 0);
+		if (ret)
+			return ret;
+	}
 
 	if (!S_ISDIR(inode->i_mode)) {
 		ret = erofs_mkfs_begin_nondirectory(ctx, inode);
@@ -2165,13 +2218,13 @@ static int erofs_mkfs_handle_inode(const struct erofs_mkfs_btctx *ctx,
 
 static bool erofs_inode_visited(struct erofs_inode *inode)
 {
-	return (unsigned long)inode->i_parent & 1UL;
+	return (uintptr_t)inode->i_parent & 1;
 }
 
 static void erofs_mark_parent_inode(struct erofs_inode *inode,
 				    struct erofs_inode *dir)
 {
-	inode->i_parent = (void *)((unsigned long)dir | 1);
+	inode->i_parent = (void *)((uintptr_t)dir | 1);
 }
 
 static int erofs_mkfs_dump_tree(const struct erofs_mkfs_btctx *ctx)
@@ -2266,30 +2319,6 @@ struct erofs_mkfs_buildtree_ctx {
 	struct erofs_importer *im;
 	bool rebuild, incremental;
 };
-#ifndef EROFS_MT_ENABLED
-#define __erofs_mkfs_build_tree erofs_mkfs_build_tree
-#endif
-
-static int __erofs_mkfs_build_tree(const struct erofs_mkfs_btctx *ctx)
-{
-	struct erofs_importer *im = ctx->im;
-
-	if (!ctx->rebuild) {
-		struct erofs_importer_params *params = im->params;
-		struct stat st;
-		int err;
-
-		err = lstat(params->source, &st);
-		if (err)
-			return -errno;
-
-		err = erofs_fill_inode(im, im->root, &st, params->source);
-		if (err)
-			return err;
-	}
-	return erofs_mkfs_dump_tree(ctx);
-}
-
 #ifdef EROFS_MT_ENABLED
 
 #ifdef HAVE_SYS_RESOURCE_H
@@ -2308,6 +2337,8 @@ static int erofs_get_fdlimit(void)
 	if (rlim.rlim_cur == RLIM_INFINITY)
 		return 0;
 	return rlim.rlim_cur;
+#elif defined(_WIN32)
+	return _getmaxstdio();
 #else
 	return _POSIX_OPEN_MAX;
 #endif
@@ -2354,7 +2385,7 @@ static int erofs_mkfs_build_tree(struct erofs_mkfs_btctx *ctx)
 	if (err)
 		goto fail;
 
-	err = __erofs_mkfs_build_tree(ctx);
+	err = erofs_mkfs_dump_tree(ctx);
 	erofs_mkfs_go(ctx, ~0, NULL, 0);
 	err2 = pthread_join(sbi->dfops_worker, &retval);
 	DBG_BUGON(!q->exited);
@@ -2373,6 +2404,8 @@ fail:
 	free(q);
 	return err;
 }
+#else
+#define erofs_mkfs_build_tree erofs_mkfs_dump_tree
 #endif
 
 int erofs_importer_load_tree(struct erofs_importer *im, bool rebuild,
@@ -2380,6 +2413,12 @@ int erofs_importer_load_tree(struct erofs_importer *im, bool rebuild,
 {
 	if (__erofs_unlikely(incremental && erofs_sb_has_metabox(im->sbi))) {
 		erofs_err("Metadata-compressed filesystems don't implement incremental builds for now");
+		return -EOPNOTSUPP;
+	}
+	if (__erofs_unlikely(incremental && im->sbi->packedinode &&
+			     erofs_sb_has_fragments(im->sbi) &&
+			     im->sbi->packed_nid > 0)) {
+		erofs_err("Incremental builds with an existing packed inode are not supported for now");
 		return -EOPNOTSUPP;
 	}
 
@@ -2395,15 +2434,15 @@ struct erofs_inode *erofs_mkfs_build_special_from_fd(struct erofs_importer *im,
 {
 	struct erofs_sb_info *sbi = im->sbi;
 	struct erofs_inode *inode;
-	struct stat st;
+	erofs_os_stat_t st;
 	void *ictx;
 	int ret;
 
-	ret = lseek(fd, 0, SEEK_SET);
+	ret = erofs_os_lseek(fd, 0, SEEK_SET);
 	if (ret < 0)
 		return ERR_PTR(-errno);
 
-	ret = fstat(fd, &st);
+	ret = erofs_os_fstat(fd, &st);
 	if (ret)
 		return ERR_PTR(-errno);
 
@@ -2422,7 +2461,7 @@ struct erofs_inode *erofs_mkfs_build_special_from_fd(struct erofs_importer *im,
 		return ERR_PTR(ret);
 	}
 
-	if (sbi->available_compr_algs &&
+	if (z_erofs_has_compressors(sbi) &&
 	    erofs_file_is_compressible(im, inode)) {
 		ictx = erofs_prepare_compressed_file(im, inode);
 		if (IS_ERR(ictx))
@@ -2438,7 +2477,7 @@ struct erofs_inode *erofs_mkfs_build_special_from_fd(struct erofs_importer *im,
 		if (ret != EROFS_RETVAL_FALLBACK)
 			 return ERR_PTR(ret);
 
-		ret = lseek(fd, 0, SEEK_SET);
+		ret = erofs_os_lseek(fd, 0, SEEK_SET);
 		if (ret < 0)
 			return ERR_PTR(-errno);
 	}
@@ -2460,7 +2499,8 @@ int erofs_fixup_root_inode(struct erofs_inode *root)
 {
 	struct erofs_sb_info *sbi = root->sbi;
 	struct erofs_inode oi;
-	unsigned int ondisk_capacity, ondisk_size;
+	unsigned int ondisk_capacity;
+	erofs_off_t ondisk_size;
 	char *ibuf;
 	int err;
 
@@ -2488,10 +2528,7 @@ int erofs_fixup_root_inode(struct erofs_inode *root)
 	if (oi.datalayout == EROFS_INODE_FLAT_INLINE)
 		ondisk_capacity += erofs_blkoff(sbi, oi.i_size);
 
-	ondisk_size = root->inode_isize + root->xattr_isize;
-	if (root->extent_isize)
-		ondisk_size = roundup(ondisk_size, 8) + root->extent_isize;
-	ondisk_size += root->idata_size;
+	ondisk_size = erofs_inode_meta_size(root) + root->idata_size;
 
 	if (ondisk_size > ondisk_capacity) {
 		erofs_err("no enough room for the root inode from nid %llu",
@@ -2526,9 +2563,9 @@ struct erofs_inode *erofs_make_empty_root_inode(struct erofs_importer *im,
 		return ERR_PTR(-ENOMEM);
 	}
 	root->i_mode = S_IFDIR | 0777;
-	root->i_uid = (!params || params->fixed_uid == -1) ? getuid() :
+	root->i_uid = (!params || params->fixed_uid == -1) ? erofs_os_getuid() :
 							     params->fixed_uid;
-	root->i_gid = (!params || params->fixed_gid == -1) ? getgid() :
+	root->i_gid = (!params || params->fixed_gid == -1) ? erofs_os_getgid() :
 							     params->fixed_gid;
 	root->i_parent = root;
 	root->i_mtime = root->sbi->epoch + root->sbi->build_time;
