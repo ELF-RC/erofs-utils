@@ -15,6 +15,7 @@ extern "C"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "defs.h"
